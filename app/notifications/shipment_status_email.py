@@ -12,6 +12,12 @@ logger = logging.getLogger(__name__)
 
 
 def _human_label(value):
+    custom = {
+        "send_mail_and_mark_done": "Send Mail and Mark as Done",
+        "mark_manual_resolve": "Mark Manual Resolve",
+    }
+    if str(value) in custom:
+        return custom[str(value)]
     special = {
         "awb": "AWB", "cod": "COD", "csv": "CSV", "edd": "EDD",
         "id": "ID", "pdf": "PDF", "rto": "RTO", "sku": "SKU", "url": "URL",
@@ -27,6 +33,24 @@ def _render_cell(value):
     if text.startswith(("https://", "http://")):
         return f'<a href="{escape(text, quote=True)}" style="color:#2563eb">{escape(text)}</a>'
     return escape(text)
+
+
+def _render_job_cell(column, value):
+    if value is None:
+        return "-"
+    if isinstance(value, (dict, list)):
+        value = json.dumps(value, ensure_ascii=False, default=str)
+    if column == "send_mail_and_mark_done" and str(value).startswith("https://"):
+        return (
+            f'<a href="{escape(str(value), quote=True)}" style="color:#2563eb">'
+            "Send Mail and Mark as Done</a>"
+        )
+    if column == "mark_manual_resolve" and str(value).startswith("https://"):
+        return (
+            f'<a href="{escape(str(value), quote=True)}" style="color:#2563eb">'
+            "Mark Manual Resolve</a>"
+        )
+    return _render_cell(value)
 
 
 def _render_table(title, values):
@@ -173,7 +197,7 @@ def _generic_job_email_bodies(title, job_id, result):
                 rows = "".join(
                     "<tr>" + "".join(
                         '<td style="padding:8px 10px;border-bottom:1px solid #e5e7eb;vertical-align:top">'
-                        f"{escape(json.dumps(item.get(column), ensure_ascii=False, default=str) if isinstance(item.get(column), (dict, list)) else str(item.get(column, '-')))}</td>"
+                        f"{_render_job_cell(column, item.get(column))}</td>"
                         for column in columns
                     ) + "</tr>"
                     for item in value
@@ -286,6 +310,69 @@ def send_shipment_status_summary_email(
         message.set_content(text_body)
         message.add_alternative(html_body, subtype="html")
 
+    return _send_smtp_message(settings, message, recipients)
+
+
+def send_shiprocket_escalation_email(settings, awb_code):
+    recipients = [
+        address.strip()
+        for address in re.split(r"[,;\n]+", settings.shipment_escalation_email_to or "")
+        if address.strip()
+    ]
+    if not (settings.gmail_app_email and settings.gmail_app_password and recipients):
+        raise RuntimeError(
+            "Configure GMAIL_APP_EMAIL, GMAIL_APP_PASSWORD, and "
+            "SHIPROCKET_ESCALATION_EMAIL_TO before sending escalations."
+        )
+
+    tracking_url = f"https://auraynia.shiprocket.co/tracking/{awb_code}"
+    text_body = (
+        "Dear Team Shiprocket,\n\n"
+        "I'm writing about a shipment that was shipped a few days back. "
+        "The tracking movement is concerning and needs immediate investigation.\n\n"
+        f"AWB - {awb_code}\n\n"
+        f"{tracking_url}\n\n"
+        "We request you to immediately:\n\n"
+        "Investigate why the shipment is stuck at a location.\n\n"
+        "Provide a confirmed delivery timeline.\n\n"
+        "Ensure this shipment is prioritized and delivered without further delay.\n\n"
+        "Prevent any incorrect RTO initiation due to courier delay.\n\n"
+        "Please treat this as a high priority escalation, as this delay is impacting "
+        "customer experience and business operations.\n\n"
+        "Awaiting your urgent response and resolution.\n\n"
+        "Warm Regards,\n"
+        "Team Auraynia"
+    )
+    html_body = (
+        '<div style="font-family:Arial,sans-serif;color:#111827;line-height:1.6">'
+        "<p>Dear Team Shiprocket,</p>"
+        "<p>I'm writing about a shipment that was shipped a few days back. "
+        "The tracking movement is concerning and needs immediate investigation.</p>"
+        f"<p><strong>AWB - {escape(awb_code)}</strong></p>"
+        f'<p><a href="{escape(tracking_url, quote=True)}">{escape(tracking_url)}</a></p>'
+        "<p>We request you to immediately:</p>"
+        "<ul>"
+        "<li>Investigate why the shipment is stuck at a location.</li>"
+        "<li>Provide a confirmed delivery timeline.</li>"
+        "<li>Ensure this shipment is prioritized and delivered without further delay.</li>"
+        "<li>Prevent any incorrect RTO initiation due to courier delay.</li>"
+        "</ul>"
+        "<p>Please treat this as a high priority escalation, as this delay is impacting "
+        "customer experience and business operations.</p>"
+        "<p>Awaiting your urgent response and resolution.</p>"
+        "<p>Warm Regards,<br>Team Auraynia</p>"
+        "</div>"
+    )
+    message = EmailMessage()
+    message["Subject"] = f"Urgent Shipment Stuck Escalation - {awb_code}"
+    message["From"] = settings.gmail_app_email
+    message["To"] = ", ".join(recipients)
+    message.set_content(text_body)
+    message.add_alternative(html_body, subtype="html")
+    return _send_smtp_message(settings, message, recipients)
+
+
+def _send_smtp_message(settings, message, recipients):
     password = settings.gmail_app_password.replace(" ", "")
     transports = (
         ("STARTTLS", 587),

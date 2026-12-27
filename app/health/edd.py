@@ -10,6 +10,7 @@ REQUIRED_TABLES = (
     "shipment_edd_job_runs",
     "shipment_snapshots",
     "shipment_edd_breaches",
+    "shipment_concern_actions",
 )
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 MIGRATIONS_DIR = PROJECT_ROOT / "db" / "migrations"

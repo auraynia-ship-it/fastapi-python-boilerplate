@@ -1,5 +1,6 @@
 import csv
 import logging
+import os
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -7,6 +8,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from app.config.settings import get_edd_job_settings
 from app.storage.blob_store import upload_bytes_to_vercel_blob
 from app.shipment_edd.shiprocket import ShiprocketClient
+from app.shipment_edd.actions import build_action_link, normalize_awb
 from app.database.supabase import SupabaseRestClient
 
 
@@ -105,6 +107,28 @@ def run_shipment_movement_concern_job(
                 continue
             snapshots.append(snapshot)
 
+    if supabase.enabled:
+        action_rows = supabase.get(
+            "shipment_concern_actions",
+            {},
+            select="awb_code",
+        )
+        actioned_awbs = {
+            normalize_awb(row.get("awb_code"))
+            for row in action_rows
+            if row.get("awb_code")
+        }
+        excluded_count = sum(
+            1 for snapshot in snapshots
+            if normalize_awb(snapshot.get("awb_code")) in actioned_awbs
+        )
+        if excluded_count:
+            logger.info("shipment_movement_concerns_skipped_actioned count=%s", excluded_count)
+        snapshots = [
+            snapshot for snapshot in snapshots
+            if normalize_awb(snapshot.get("awb_code")) not in actioned_awbs
+        ]
+
     tracking_by_awb = shiprocket.fetch_tracking_for_awbs(
         snapshot["awb_code"] for snapshot in snapshots
     )
@@ -134,8 +158,13 @@ def run_shipment_movement_concern_job(
         if concern:
             movement_concerns.append(concern)
 
-    report_csv_path = write_movement_concern_csv(
+    report_concerns = add_action_links(
         movement_concerns,
+        None if dry_run else settings.app_base_url,
+        None if dry_run else os.getenv("CRON_SECRET"),
+    )
+    report_csv_path = write_movement_concern_csv(
+        report_concerns,
         settings.report_dir,
         today,
     )
@@ -206,7 +235,7 @@ def run_shipment_movement_concern_job(
     if awb_only:
         response["awb_codes"] = awb_codes
     else:
-        response["movement_concerns"] = movement_concerns
+        response["movement_concerns"] = report_concerns
 
     return response
 
@@ -481,6 +510,8 @@ def write_movement_concern_csv(movement_concerns, report_dir, today):
         "EDD",
         "edd_delayed",
         "updated_edd_date",
+        "Send Mail and Mark as Done",
+        "Mark Manual Resolve",
         "days_until_edd",
         "days_since_last_movement",
         "last_movement_date",
@@ -498,10 +529,39 @@ def write_movement_concern_csv(movement_concerns, report_dir, today):
                 key: concern.get("edd") if key == "EDD" else concern.get(key)
                 for key in fieldnames
             }
+            row["Send Mail and Mark as Done"] = concern.get("send_mail_and_mark_done")
+            row["Mark Manual Resolve"] = concern.get("mark_manual_resolve")
             row["reasons"] = "; ".join(concern.get("reasons") or [])
             writer.writerow(row)
 
     return report_path
+
+
+def add_action_links(movement_concerns, app_base_url, action_secret):
+    if movement_concerns and not (app_base_url and action_secret):
+        logger.warning(
+            "shipment_concern_action_links_unavailable app_base_url_present=%s "
+            "cron_secret_present=%s",
+            bool(app_base_url),
+            bool(action_secret),
+        )
+    linked_concerns = []
+    for concern in movement_concerns:
+        linked_concern = dict(concern)
+        linked_concern["send_mail_and_mark_done"] = build_action_link(
+            app_base_url,
+            concern.get("awb_code"),
+            "email_escalation",
+            action_secret,
+        )
+        linked_concern["mark_manual_resolve"] = build_action_link(
+            app_base_url,
+            concern.get("awb_code"),
+            "manual_resolve",
+            action_secret,
+        )
+        linked_concerns.append(linked_concern)
+    return linked_concerns
 
 
 def first_value(mapping, keys):
