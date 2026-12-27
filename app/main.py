@@ -15,7 +15,6 @@ from fastapi.concurrency import run_in_threadpool
 from app.config.settings import get_edd_job_settings, load_env_file
 from app.health.edd import check_edd_system_health, run_edd_migration
 from app.cron_jobs.shipment_edd import (
-    run_edd_breach_job,
     run_shipment_movement_concern_job,
 )
 from app.cron_jobs.data_retention import run_data_retention_job
@@ -1218,15 +1217,6 @@ def run_lost_packets_in_background(job_id: str, from_date_value: str, to_date_va
             logger.exception("lost_packets_job_status_update_failed job_id=%s", job_id)
 
 
-@app.get("/api/jobs/edd-breach/run", include_in_schema=False)
-async def run_shipment_edd_breach_job(
-    request: Request,
-    dry_run: bool = Query(False),
-):
-    require_vercel_cron_auth(request)
-    return await execute_shipment_edd_breach_job(dry_run)
-
-
 @app.get("/api/jobs/data-retention/run", include_in_schema=False)
 def run_data_retention(request: Request):
     require_vercel_cron_auth(request)
@@ -1280,53 +1270,6 @@ async def run_shipment_movement_concerns_cron(
         dry_run=False,
         awb_only=False,
     )
-
-
-@app.post("/api/shipments/edd-breaches/run", summary="Run Shipment EDD Breach Job")
-async def run_shipment_edd_breach_job_endpoint(
-    background_tasks: BackgroundTasks,
-    dry_run: bool = Query(False),
-):
-    settings = get_edd_job_settings()
-    supabase = SupabaseRestClient(settings.supabase_url, settings.supabase_key)
-    if not supabase.enabled:
-        raise HTTPException(status_code=503, detail="Supabase is required to track background jobs")
-    job_id = str(uuid4())
-    now = datetime.now(timezone.utc).isoformat()
-    try:
-        supabase.insert("shipment_edd_job_runs", {
-            "id": job_id,
-            "job_name": "shipment_edd_breach",
-            "status": "queued",
-            "started_at": now,
-            "dry_run": dry_run,
-        })
-    except Exception as error:
-        raise HTTPException(status_code=502, detail=f"Unable to queue job: {error}") from error
-    background_tasks.add_task(run_edd_breach_job_in_background, job_id, dry_run)
-    return JSONResponse(
-        status_code=202,
-        content={
-            "job_id": job_id,
-            "status": "queued",
-            "status_url": f"/api/shipments/edd-breaches/runs/{job_id}",
-        },
-    )
-
-
-@app.get("/api/shipments/edd-breaches/runs/{job_id}", summary="Get EDD Breach Job Status")
-def get_shipment_edd_breach_job_status(job_id: str):
-    settings = get_edd_job_settings()
-    supabase = SupabaseRestClient(settings.supabase_url, settings.supabase_key)
-    if not supabase.enabled:
-        raise HTTPException(status_code=503, detail="Supabase is not configured")
-    try:
-        rows = supabase.get("shipment_edd_job_runs", {"id": f"eq.{job_id}"})
-    except Exception as error:
-        raise HTTPException(status_code=502, detail=f"Unable to read job status: {error}") from error
-    if not rows:
-        raise HTTPException(status_code=404, detail="Job not found")
-    return rows[0]
 
 
 @app.post(
@@ -1384,7 +1327,7 @@ def get_shipment_movement_concern_job_status(job_id: str):
             concerns = supabase.get(
                 "shipment_movement_concerns",
                 {"job_run_id": f"eq.{job_id}"},
-                select="awb_code,severity,reasons,edd,days_until_edd,days_since_last_movement,last_movement_date,shiprocket_order_id,channel_order_id,shipment_id,courier_name,status",
+                select="awb_code,severity,reasons,edd,edd_delayed,updated_edd_date,days_until_edd,days_since_last_movement,last_movement_date,shiprocket_order_id,channel_order_id,shipment_id,courier_name,status",
             )
             result["movement_concerns"] = concerns
         return result
@@ -1430,36 +1373,6 @@ def run_movement_concern_job_in_background(job_id: str, dry_run: bool, awb_only:
             logger.exception("movement_concern_job_status_update_failed job_id=%s", job_id)
 
 
-def run_edd_breach_job_in_background(job_id: str, dry_run: bool):
-    settings = get_edd_job_settings()
-    supabase = SupabaseRestClient(settings.supabase_url, settings.supabase_key)
-    try:
-        supabase.update("shipment_edd_job_runs", {"id": f"eq.{job_id}"}, {"status": "running"})
-        result = run_edd_breach_job(dry_run=dry_run, job_run_id=job_id)
-        send_job_completion_email(
-            settings,
-            job_id,
-            result,
-            settings.shipment_edd_breach_email_to,
-            "Shipment EDD breaches",
-            "edd_breach",
-        )
-    except Exception as error:
-        logger.exception("edd_breach_background_job_failed job_id=%s", job_id)
-        try:
-            supabase.update(
-                "shipment_edd_job_runs",
-                {"id": f"eq.{job_id}"},
-                {
-                    "status": "failed",
-                    "completed_at": datetime.now(timezone.utc).isoformat(),
-                    "error_message": str(error),
-                },
-            )
-        except Exception:
-            logger.exception("edd_breach_background_job_status_update_failed job_id=%s", job_id)
-
-
 @app.get("/api/db/health", summary="Check Shipment EDD System Health")
 def check_shipment_edd_health():
     return check_edd_system_health()
@@ -1473,31 +1386,6 @@ def run_shipment_edd_db_migration():
         raise HTTPException(
             status_code=502,
             detail=f"Shipment EDD migration failed: {error}",
-        ) from error
-
-
-async def execute_shipment_edd_breach_job(
-    dry_run: bool,
-):
-    logger.info("edd_breach_endpoint_called dry_run=%s", dry_run)
-    try:
-        result = await run_in_threadpool(run_edd_breach_job, dry_run=dry_run)
-        logger.info(
-            "edd_breach_endpoint_completed dry_run=%s breaches_found=%s report_blob_url_present=%s",
-            dry_run,
-            result.get("breaches_found"),
-            bool(result.get("report_blob_url")),
-        )
-        logger.info(
-            "edd_breach_endpoint_response=%s",
-            json.dumps(result, default=str, ensure_ascii=True),
-        )
-        return result
-    except Exception as error:
-        logger.exception("edd_breach_endpoint_failed dry_run=%s", dry_run)
-        raise HTTPException(
-            status_code=502,
-            detail=f"Shipment EDD breach job failed: {error}",
         ) from error
 
 
