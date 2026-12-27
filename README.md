@@ -33,7 +33,13 @@ The root `main.py` is retained as a local Uvicorn entry point; the Vercel
 function at `api/index.py` imports the app from `app/main.py`. New application
 code should import from the packages above.
 
-## Shipment EDD Breach Job
+## Shipment Movement and EDD Monitoring
+
+The daily movement concerns job includes open shipments whose EDD has passed.
+These appear in the movement concerns CSV and job results with the reason
+`EDD breached and shipment is still open`; there is no separate EDD breach cron
+or report now. Older EDD job and breach tables remain in the database schema
+for compatibility and are still covered by data retention.
 
 ## Shopify Orders Webhooks and Meta Purchase CAPI
 
@@ -132,35 +138,17 @@ Job status and results are stored in Supabase and require migration
 `011_service_role_table_grants.sql` grants the app's server-side Supabase role
 Data API access to its tables.
 
-The app includes a daily Shiprocket EDD breach job at:
-
-```bash
-GET /api/jobs/edd-breach/run
-```
-
-You can also trigger the same task manually from the API docs with:
-
-```bash
-POST /api/shipments/edd-breaches/run
-```
-
-The endpoint returns `202 Accepted` with a `job_id` and `status_url`. Poll the
-status URL to see whether the run is `queued`, `running`, `completed`, or
-`failed`, along with its result fields when complete. Job tracking requires
-Supabase configuration. Apply pending migrations before using this endpoint.
-
-Vercel Cron also runs the status summary, discounted orders, and movement
-concerns jobs daily. Status summary and discounted orders use the previous
+Vercel Cron runs the status summary, discounted orders, and movement
+concerns jobs daily. Movement concerns includes open shipments past their EDD,
+along with stuck shipments and concerning carrier statuses. Status summary and discounted orders use the previous
 30 complete calendar days, ending yesterday in `EDD_JOB_TIMEZONE`; movement
 concerns uses its normal daily scan. The schedules in `vercel.json` are 20:00
 IST for status summary, 19:00 IST for discounted orders, and 21:00 IST for
-movement concerns. EDD breaches run at 22:00 IST; data retention runs at
-09:30 IST.
+movement concerns; data retention runs at 09:30 IST.
 Set `CRON_SECRET` in Vercel so its scheduled requests can authenticate. The
-existing EDD breach and data retention cron routes use the same secret. Vercel
-Cron runs only on production deployments.
+remaining cron routes use the same secret. Vercel Cron runs only on production deployments.
 
-To find stuck or slow-moving shipments separately from EDD breaches:
+To find stuck, slow-moving, or EDD-breached shipments:
 
 ```bash
 POST /api/shipments/movement-concerns/run
@@ -201,14 +189,13 @@ GMAIL_APP_PASSWORD=your-16-character-google-app-password
 SHIPMENT_STATUS_SUMMARY_EMAIL_TO=recipient1@example.com,recipient2@example.com
 SHIPMENT_STATUS_SUMMARY_SKUS=Jewellery Chocolate:48297641869364,Bangle Box:BB-0024,Bangle Box:BB-0026
 DISCOUNTED_ORDERS_EMAIL_TO=orders@example.com
-EDD_BREACH_EMAIL_TO=shipping@example.com
 SHIPMENT_MOVEMENT_CONCERNS_EMAIL_TO=shipping@example.com
 ```
 
 Separate multiple recipients with commas or semicolons.
-The three additional `*_EMAIL_TO` settings route completion emails for
-`/api/orders/discounted`, `/api/shipments/edd-breaches/run`, and
-`/api/shipments/movement-concerns/run`, respectively. They use the same Gmail
+The additional `*_EMAIL_TO` settings route completion emails for
+`/api/orders/discounted` and `/api/shipments/movement-concerns/run`. The
+movement concerns email includes EDD breach findings. These use the same Gmail
 SMTP credentials above and accept comma-separated recipient lists.
 Separate SKU entries with commas and put a colon between each display name and
 its Shiprocket channel SKU. Entries with the same display name are grouped into
@@ -267,19 +254,11 @@ On Vercel, the FastAPI app is served from `api/index.py`, so:
 
 The root URL `/` is a static page (`public/index.html`) that redirects to `/api/docs`.
 
-The job:
-
-- fetches Shiprocket orders for the configured lookback window
-- extracts shipment/AWB data from each order
-- flags a breach when `today > edd`, `delivered_date` is empty, and `rto_initiated_date` is empty
-- writes a CSV report under `reports/` locally or `/tmp/shipment_edd_reports` on Vercel
-- prints breached AWBs in the server logs
-- stores job runs, latest shipment snapshots, and daily breach rows in Supabase
-
 The movement-concerns endpoint:
 
 - fetches Shiprocket orders for the configured lookback window
-- flags open shipments that are stuck, near EDD with stale movement, breached, or carrying concerning carrier statuses
+- refreshes shipment tracking activities from Shiprocket in batches of up to 50 AWBs
+- flags open shipments that are stuck, near EDD with stale movement, past EDD, or carrying concerning carrier statuses
 - skips shipments with status `Out for Pickup` or `Pickup Scheduled`
 - the status URL returns `movement_concerns_found`, report paths, and stored concern details
 - when started with `awb_only=true`, the status URL returns `awb_codes` without the full concern list
@@ -294,9 +273,7 @@ db/migrations/001_shipment_edd_breach.sql
 
 Tables created:
 
-- `shipment_edd_job_runs`: one row per job execution, counts, report path, and breached AWBs
 - `shipment_snapshots`: latest known state per AWB, including EDD/delivery/RTO dates and raw Shiprocket payload
-- `shipment_edd_breaches`: one row per AWB per breach date, including delay days and useful order/shipment metadata
 
 Useful environment variables:
 
@@ -311,7 +288,7 @@ SHIPROCKET_ORDER_WINDOW_DAYS=30
 SHIPROCKET_MAX_PAGES=20
 SHIPROCKET_PER_PAGE=100
 EDD_REPORT_DIR=reports
-EDD_REPORT_BLOB_PREFIX=edd-breach-reports
+EDD_REPORT_BLOB_PREFIX=shipment-reports
 EDD_REPORT_BLOB_ACCESS=public
 BLOB_READ_WRITE_TOKEN=
 LOG_LEVEL=INFO
@@ -328,9 +305,9 @@ Vercel. Prefer credentials over a pasted `SHIPROCKET_TOKEN`, because Shiprocket
 tokens expire and the app can only refresh them when both credentials are
 available.
 
-The EDD breach run creates a PDF report for every completed non-dry run,
-including days with zero breaches. If `BLOB_READ_WRITE_TOKEN` is configured, the
-PDF is uploaded to Vercel Blob and the API response includes `report_blob_url`.
+The movement concerns run creates a CSV report for every completed run,
+including days with no concerns. If `BLOB_READ_WRITE_TOKEN` is configured, the
+CSV is uploaded to Vercel Blob and the API response includes `report_blob_url`.
 Dry runs skip blob uploads.
 
 Blob uploads use Vercel Blob's HTTP API directly, so they do not depend on the
@@ -339,17 +316,12 @@ variables.
 
 Useful log lines to check in Vercel Runtime Logs after triggering the job:
 
-- `edd_breach_job_started` shows whether blob config is present.
-- `edd_breach_reports_created` shows the CSV/PDF paths created by the run.
-- `edd_breach_blob_upload_skipped` shows the exact skip reason.
-- `edd_breach_blob_upload_completed` includes the uploaded blob URL.
+- `shipment_movement_concern_job_started` shows whether blob config is present.
+- `shipment_movement_concern_job_completed` shows how many concerns were found.
 
 For local testing:
 
 ```bash
-curl "http://localhost:3000/api/jobs/edd-breach/run?dry_run=true"
-curl -X POST "http://localhost:3000/api/shipments/edd-breaches/run?dry_run=true"
-curl "http://localhost:3000/api/shipments/edd-breaches/runs/<job_id>"
 curl -X POST "http://localhost:3000/api/shipments/movement-concerns/run?dry_run=true"
 curl -X POST "http://localhost:3000/api/shipments/movement-concerns/run?dry_run=true&awb_only=true"
 curl "http://localhost:3000/api/shipments/lost-packets?from=2026-10-01&to=2026-10-25"

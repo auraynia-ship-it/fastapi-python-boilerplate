@@ -47,7 +47,6 @@ class EddJobSettings:
     email_test_endpoint_token: str | None
     shipment_status_summary_skus: str | None
     discounted_orders_email_to: str | None
-    shipment_edd_breach_email_to: str | None
     shipment_movement_concerns_email_to: str | None
     lost_packets_email_to: str | None
 
@@ -83,7 +82,7 @@ def get_edd_job_settings():
             or os.getenv("VERCEL_BLOB_READ_WRITE_TOKEN")
         ),
         blob_access=os.getenv("EDD_REPORT_BLOB_ACCESS", "public"),
-        blob_prefix=os.getenv("EDD_REPORT_BLOB_PREFIX", "edd-breach-reports"),
+        blob_prefix=os.getenv("EDD_REPORT_BLOB_PREFIX", "shipment-reports"),
         order_window_days=_int_env("SHIPROCKET_ORDER_WINDOW_DAYS", 30),
         max_pages=_int_env("SHIPROCKET_MAX_PAGES", 20),
         per_page=_int_env("SHIPROCKET_PER_PAGE", 100),
@@ -95,7 +94,6 @@ def get_edd_job_settings():
         email_test_endpoint_token=os.getenv("EMAIL_TEST_ENDPOINT_TOKEN"),
         shipment_status_summary_skus=os.getenv("SHIPMENT_STATUS_SUMMARY_SKUS"),
         discounted_orders_email_to=os.getenv("DISCOUNTED_ORDERS_EMAIL_TO"),
-        shipment_edd_breach_email_to=os.getenv("EDD_BREACH_EMAIL_TO"),
         shipment_movement_concerns_email_to=os.getenv("SHIPMENT_MOVEMENT_CONCERNS_EMAIL_TO"),
         lost_packets_email_to=os.getenv("LOST_PACKETS_EMAIL_TO"),
     )

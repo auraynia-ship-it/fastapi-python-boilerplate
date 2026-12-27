@@ -9,6 +9,7 @@ from urllib.request import Request, urlopen
 SHIPROCKET_BASE_URL = "https://apiv2.shiprocket.in/v1/external"
 SHIPROCKET_LOGIN_URL = f"{SHIPROCKET_BASE_URL}/auth/login"
 SHIPROCKET_ORDERS_URL = f"{SHIPROCKET_BASE_URL}/orders"
+SHIPROCKET_TRACK_AWBS_URL = f"{SHIPROCKET_BASE_URL}/courier/track/awbs"
 SHIPROCKET_SERVICEABILITY_URL = f"{SHIPROCKET_BASE_URL}/courier/serviceability/"
 logger = logging.getLogger(__name__)
 
@@ -91,6 +92,22 @@ class ShiprocketClient:
         if mode:
             params["mode"] = mode
         return self._request(f"{SHIPROCKET_SERVICEABILITY_URL}?{urlencode(params)}")
+
+    def fetch_tracking_for_awbs(self, awb_codes, batch_size=50):
+        tracking_by_awb = {}
+        normalized_awbs = list(dict.fromkeys(str(awb).strip() for awb in awb_codes if awb))
+
+        for start in range(0, len(normalized_awbs), batch_size):
+            batch = normalized_awbs[start : start + batch_size]
+            response = self._request(
+                SHIPROCKET_TRACK_AWBS_URL,
+                method="POST",
+                payload={"awbs": batch},
+            )
+            if isinstance(response, dict):
+                tracking_by_awb.update(response)
+
+        return tracking_by_awb
 
     def _request(
         self,
