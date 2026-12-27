@@ -48,6 +48,8 @@ class EddJobSettings:
     shipment_status_summary_skus: str | None
     discounted_orders_email_to: str | None
     shipment_movement_concerns_email_to: str | None
+    shipment_escalation_email_to: str | None
+    app_base_url: str | None
     lost_packets_email_to: str | None
 
 
@@ -95,5 +97,7 @@ def get_edd_job_settings():
         shipment_status_summary_skus=os.getenv("SHIPMENT_STATUS_SUMMARY_SKUS"),
         discounted_orders_email_to=os.getenv("DISCOUNTED_ORDERS_EMAIL_TO"),
         shipment_movement_concerns_email_to=os.getenv("SHIPMENT_MOVEMENT_CONCERNS_EMAIL_TO"),
+        shipment_escalation_email_to=os.getenv("SHIPROCKET_ESCALATION_EMAIL_TO"),
+        app_base_url=os.getenv("APP_BASE_URL"),
         lost_packets_email_to=os.getenv("LOST_PACKETS_EMAIL_TO"),
     )

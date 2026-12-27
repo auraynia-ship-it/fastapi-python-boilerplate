@@ -19,8 +19,12 @@ from app.cron_jobs.shipment_edd import (
 )
 from app.cron_jobs.data_retention import run_data_retention_job
 from app.shipment_edd.shiprocket import ShiprocketClient, ShiprocketError
+from app.shipment_edd.actions import normalize_awb, valid_awb, verify_action_link
 from app.database.supabase import SupabaseRestClient
-from app.notifications.shipment_status_email import send_shipment_status_summary_email
+from app.notifications.shipment_status_email import (
+    send_shipment_status_summary_email,
+    send_shiprocket_escalation_email,
+)
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 from app.shopify.meta import (
     MetaDeliveryError,
@@ -1310,6 +1314,135 @@ async def run_shipment_movement_concern_job_endpoint(
 
 
 @app.get(
+    "/api/shipments/movement-concerns/actions/send-mail-and-mark-done",
+    response_class=HTMLResponse,
+    summary="Escalate a shipment to Shiprocket and mark it done",
+)
+def send_shipment_escalation_and_mark_done(
+    awb: str = Query(...),
+    expires: int = Query(...),
+    sig: str = Query(...),
+):
+    return complete_shipment_concern_action(
+        awb=awb,
+        action_type="email_escalation",
+        expires=expires,
+        signature=sig,
+    )
+
+
+@app.get(
+    "/api/shipments/movement-concerns/actions/mark-manual-resolve",
+    response_class=HTMLResponse,
+    summary="Mark a shipment concern as manually resolved",
+)
+def mark_shipment_concern_manually_resolved(
+    awb: str = Query(...),
+    expires: int = Query(...),
+    sig: str = Query(...),
+):
+    return complete_shipment_concern_action(
+        awb=awb,
+        action_type="manual_resolve",
+        expires=expires,
+        signature=sig,
+    )
+
+
+def complete_shipment_concern_action(awb, action_type, expires, signature):
+    awb = normalize_awb(awb)
+    if not valid_awb(awb):
+        raise HTTPException(status_code=400, detail="Invalid AWB.")
+    secret = os.getenv("CRON_SECRET")
+    if not verify_action_link(awb, action_type, expires, signature, secret):
+        raise HTTPException(status_code=403, detail="This action link is invalid or expired.")
+
+    settings = get_edd_job_settings()
+    supabase = SupabaseRestClient(settings.supabase_url, settings.supabase_key)
+    if not supabase.enabled:
+        raise HTTPException(status_code=503, detail="Supabase is required to record this action.")
+
+    try:
+        existing = supabase.get(
+            "shipment_concern_actions",
+            {"awb_code": f"eq.{awb}"},
+            select="awb_code,action_type,completed_at",
+        )
+        if existing:
+            previous_action = existing[0].get("action_type")
+            return shipment_action_result_page(
+                awb,
+                "This shipment was already marked as done.",
+                previous_action,
+            )
+
+        recipient = None
+        if action_type == "email_escalation":
+            try:
+                send_shiprocket_escalation_email(settings, awb)
+            except Exception as error:
+                logger.exception("shipment_concern_escalation_email_failed awb=%s", awb)
+                raise HTTPException(
+                    status_code=502,
+                    detail=f"Escalation email was not sent: {error}",
+                ) from error
+            recipient = settings.shipment_escalation_email_to
+
+        supabase.insert(
+            "shipment_concern_actions",
+            {
+                "awb_code": awb,
+                "action_type": action_type,
+                "recipient": recipient,
+            },
+        )
+    except HTTPException:
+        raise
+    except Exception as error:
+        # A concurrent click may have recorded the AWB after the initial read.
+        try:
+            existing = supabase.get(
+                "shipment_concern_actions",
+                {"awb_code": f"eq.{awb}"},
+                select="awb_code,action_type,completed_at",
+            )
+            if existing:
+                return shipment_action_result_page(
+                    awb,
+                    "This shipment was already marked as done.",
+                    existing[0].get("action_type"),
+                )
+        except Exception:
+            logger.exception("shipment_concern_action_duplicate_check_failed awb=%s", awb)
+        logger.exception("shipment_concern_action_record_failed awb=%s", awb)
+        raise HTTPException(
+            status_code=502,
+            detail="Unable to record the shipment action.",
+        ) from error
+
+    logger.info("shipment_concern_action_completed awb=%s action_type=%s", awb, action_type)
+    message = (
+        "Escalation email sent and shipment marked as done."
+        if action_type == "email_escalation"
+        else "Shipment marked as manually resolved."
+    )
+    return shipment_action_result_page(awb, message, action_type)
+
+
+def shipment_action_result_page(awb, message, action_type):
+    action_label = {
+        "email_escalation": "Shiprocket escalation",
+        "manual_resolve": "manual resolution",
+    }.get(action_type, "shipment action")
+    return HTMLResponse(
+        "<!doctype html><html><head><meta charset='utf-8'>"
+        "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+        "<title>Shipment action</title></head>"
+        "<body style='font-family:Arial,sans-serif;max-width:640px;margin:48px auto;padding:0 20px;color:#111827'>"
+        f"<h1>{message}</h1><p>AWB: <strong>{awb}</strong></p>"
+        f"<p>Action: {action_label}</p></body></html>"
+    )
+@app.get(
     "/api/shipments/movement-concerns/runs/{job_id}",
     summary="Get Shipment Movement Concern Job Status",
 )
@@ -1413,7 +1546,7 @@ async def execute_shipment_movement_concern_job(
         )
         logger.info(
             "shipment_movement_concern_endpoint_response=%s",
-            json.dumps(result, default=str, ensure_ascii=True),
+            json.dumps(redact_concern_action_links(result), default=str, ensure_ascii=True),
         )
         return result
     except Exception as error:
@@ -1426,6 +1559,23 @@ async def execute_shipment_movement_concern_job(
             status_code=502,
             detail=f"Shipment movement concern job failed: {error}",
         ) from error
+
+
+def redact_concern_action_links(result):
+    safe_result = dict(result)
+    concerns = safe_result.get("movement_concerns")
+    if isinstance(concerns, list):
+        safe_result["movement_concerns"] = [
+            {
+                key: value
+                for key, value in concern.items()
+                if key not in {"send_mail_and_mark_done", "mark_manual_resolve"}
+            }
+            if isinstance(concern, dict)
+            else concern
+            for concern in concerns
+        ]
+    return safe_result
 
 
 @app.get("/", response_class=HTMLResponse)

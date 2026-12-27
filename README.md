@@ -190,6 +190,8 @@ SHIPMENT_STATUS_SUMMARY_EMAIL_TO=recipient1@example.com,recipient2@example.com
 SHIPMENT_STATUS_SUMMARY_SKUS=Jewellery Chocolate:48297641869364,Bangle Box:BB-0024,Bangle Box:BB-0026
 DISCOUNTED_ORDERS_EMAIL_TO=orders@example.com
 SHIPMENT_MOVEMENT_CONCERNS_EMAIL_TO=shipping@example.com
+SHIPROCKET_ESCALATION_EMAIL_TO=pink@example.com
+APP_BASE_URL=https://your-production-domain.example
 ```
 
 Separate multiple recipients with commas or semicolons.
@@ -197,6 +199,12 @@ The additional `*_EMAIL_TO` settings route completion emails for
 `/api/orders/discounted` and `/api/shipments/movement-concerns/run`. The
 movement concerns email includes EDD breach findings. These use the same Gmail
 SMTP credentials above and accept comma-separated recipient lists.
+The movement concern CSV and completion email also include signed, one-use links
+to send a Shiprocket escalation or mark an AWB manually resolved. Configure
+`SHIPROCKET_ESCALATION_EMAIL_TO` for escalation delivery and `APP_BASE_URL` for
+absolute action links. The links are signed with `CRON_SECRET` and expire after
+30 days. An AWB recorded in `shipment_concern_actions` is omitted from later
+movement-concern runs.
 Separate SKU entries with commas and put a colon between each display name and
 its Shiprocket channel SKU. Entries with the same display name are grouped into
 one report, matching any of their listed SKU values.
