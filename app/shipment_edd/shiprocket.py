@@ -1,5 +1,8 @@
+import base64
 import json
 import logging
+import threading
+import time
 from datetime import date, timedelta
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
@@ -12,6 +15,10 @@ SHIPROCKET_ORDERS_URL = f"{SHIPROCKET_BASE_URL}/orders"
 SHIPROCKET_TRACK_AWBS_URL = f"{SHIPROCKET_BASE_URL}/courier/track/awbs"
 SHIPROCKET_SERVICEABILITY_URL = f"{SHIPROCKET_BASE_URL}/courier/serviceability/"
 logger = logging.getLogger(__name__)
+TOKEN_CACHE_TTL_SECONDS = 9 * 24 * 60 * 60
+TOKEN_EXPIRY_BUFFER_SECONDS = 5 * 60
+_TOKEN_CACHE = {}
+_TOKEN_CACHE_LOCK = threading.RLock()
 
 
 class ShiprocketError(RuntimeError):
@@ -20,10 +27,11 @@ class ShiprocketError(RuntimeError):
 
 class ShiprocketClient:
     def __init__(self, token=None, email=None, password=None, timeout=30):
-        self.token = token
         self.email = email
         self.password = password
         self.timeout = timeout
+        cached_token = get_cached_token(email) if email and password else None
+        self.token = cached_token or token
 
     def refresh_token(self):
         if not self.email or not self.password:
@@ -37,21 +45,32 @@ class ShiprocketClient:
                 "SHIPROCKET_PASSWORD so the job can refresh a Shiprocket token."
             )
 
-        logger.info("shiprocket_token_refresh_started email_present=%s", bool(self.email))
-        response_data = self._request(
-            SHIPROCKET_LOGIN_URL,
-            method="POST",
-            payload={"email": self.email, "password": self.password},
-            include_auth=False,
-            retry_on_unauthorized=False,
-        )
-        token = response_data.get("token")
-        if not token:
-            raise ShiprocketError("Shiprocket login response did not include a token.")
+        with _TOKEN_CACHE_LOCK:
+            cached_token = get_cached_token(self.email)
+            if cached_token:
+                self.token = cached_token
+                logger.info("shiprocket_token_cache_hit")
+                return cached_token
 
-        self.token = token
-        logger.info("shiprocket_token_refresh_completed")
-        return token
+            logger.info("shiprocket_token_refresh_started email_present=%s", bool(self.email))
+            response_data = self._request(
+                SHIPROCKET_LOGIN_URL,
+                method="POST",
+                payload={"email": self.email, "password": self.password},
+                include_auth=False,
+                retry_on_unauthorized=False,
+            )
+            token = response_data.get("token")
+            if not token:
+                raise ShiprocketError("Shiprocket login response did not include a token.")
+
+            self.token = token
+            cache_token(self.email, token)
+            logger.info(
+                "shiprocket_token_refresh_completed cache_ttl_seconds=%s",
+                token_cache_ttl(token),
+            )
+            return token
 
     def fetch_orders(self, start_date=None, end_date=None, max_pages=20, per_page=100):
         orders = []
@@ -134,6 +153,8 @@ class ShiprocketClient:
         except HTTPError as error:
             if error.code == 401 and include_auth and retry_on_unauthorized:
                 logger.warning("shiprocket_request_unauthorized_refreshing url=%s", url)
+                invalidate_cached_token(self.email, self.token)
+                self.token = None
                 self.refresh_token()
                 return self._request(
                     url,
@@ -154,6 +175,59 @@ class ShiprocketClient:
         except (URLError, TimeoutError, json.JSONDecodeError) as error:
             logger.warning("shiprocket_request_error url=%s error=%s", url, error)
             raise ShiprocketError(f"Unable to call Shiprocket API: {error}") from error
+
+
+def get_cached_token(email):
+    if not email:
+        return None
+    with _TOKEN_CACHE_LOCK:
+        key = email.strip().lower()
+        entry = _TOKEN_CACHE.get(key)
+        if not entry:
+            return None
+        token, expires_at = entry
+        if expires_at <= time.time():
+            _TOKEN_CACHE.pop(key, None)
+            return None
+        return token
+
+
+def cache_token(email, token):
+    if email:
+        with _TOKEN_CACHE_LOCK:
+            _TOKEN_CACHE[email.strip().lower()] = (
+                token,
+                time.time() + token_cache_ttl(token),
+            )
+
+
+def invalidate_cached_token(email, token=None):
+    if not email:
+        return
+    with _TOKEN_CACHE_LOCK:
+        key = email.strip().lower()
+        cached = _TOKEN_CACHE.get(key)
+        if cached and (token is None or cached[0] == token):
+            _TOKEN_CACHE.pop(key, None)
+
+
+def token_cache_ttl(token):
+    expires_at = jwt_expiration(token)
+    if expires_at is None:
+        return TOKEN_CACHE_TTL_SECONDS
+    remaining = expires_at - time.time() - TOKEN_EXPIRY_BUFFER_SECONDS
+    return max(0, min(TOKEN_CACHE_TTL_SECONDS, int(remaining)))
+
+
+def jwt_expiration(token):
+    try:
+        payload_segment = token.split(".")[1]
+        payload_segment += "=" * (-len(payload_segment) % 4)
+        payload = json.loads(base64.urlsafe_b64decode(payload_segment).decode("utf-8"))
+        expires_at = payload.get("exp")
+        return float(expires_at) if expires_at is not None else None
+    except (IndexError, ValueError, TypeError, json.JSONDecodeError):
+        return None
 
 
 def extract_orders(response):

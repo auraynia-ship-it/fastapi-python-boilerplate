@@ -305,6 +305,13 @@ Vercel. Prefer credentials over a pasted `SHIPROCKET_TOKEN`, because Shiprocket
 tokens expire and the app can only refresh them when both credentials are
 available.
 
+Shiprocket access tokens are cached in process memory across the serviceability
+endpoint and shipment jobs. The cache expires five minutes before a JWT's
+`exp` time, or after nine days when the token has no readable expiry. A 401
+clears the cached token and triggers a fresh login. On Vercel, this cache is
+local to each warm function instance, so cold starts and separate instances may
+authenticate independently.
+
 The movement concerns run creates a CSV report for every completed run,
 including days with no concerns. If `BLOB_READ_WRITE_TOKEN` is configured, the
 CSV is uploaded to Vercel Blob and the API response includes `report_blob_url`.
